@@ -1,5 +1,7 @@
 """引擎级自测：重点覆盖同刻解停、隔离后恢复等边界语义。"""
 
+from decimal import Decimal
+
 import pytest
 
 from app.engine import simulate
@@ -286,3 +288,226 @@ def test_validation_rejects_input_after_end_and_duplicate_id():
                 "pauses": [],
             }
         )
+
+
+# ---------------------------------------------------------------------------
+# 十进制精确时间：1 纳秒在 10^9 秒量级仍可区分（原 float + 1e-9 容差会误判）
+# ---------------------------------------------------------------------------
+
+BASE = Decimal(1_000_000_000)
+NANO = Decimal("0.000000001")  # 1 纳秒（秒为单位）
+
+
+def _ints(result):
+    return [int(t) for t in result["queues"][0]["isolation_times"]]
+
+
+def test_one_nanosecond_apart_packets_are_not_same_moment_at_1e9():
+    """相隔 1 纳秒的两个包（t=10^9 与 t=10^9+1ns）不能被并成同刻。
+
+    旧实现用 float + 1e-9 容差：10^9 量级下 1ns 间隔 <= 容差，会被当作同刻，
+    且在 float 里两者甚至相等。修复后按十进制精确判定，两个包分别按各自
+    入队时刻处置。
+    """
+    res = simulate(
+        build(
+            10, 5, BASE + Decimal(1),
+            packets=[
+                {"id": "a", "queue": 0, "enqueue_time": BASE},
+                {"id": "b", "queue": 0, "enqueue_time": BASE + NANO},
+            ],
+        )
+    )
+    assert q0(res)["sent"] == [
+        {"packet_id": "a", "time": BASE},
+        {"packet_id": "b", "time": BASE + NANO},
+    ]
+
+
+def test_one_nanosecond_decides_unpause_beats_isolation_at_1e9():
+    """暂停到期与阈值相差 1 纳秒时，先后判定必须准确（10^9 量级）。
+
+    * 到期恰在阈值同刻（duration=threshold）：先解停，不隔离；
+    * 到期晚 1 纳秒：阈值先到，隔离并丢弃积压；
+    * 到期早 1 纳秒：解停先到，不隔离，积压按期发出。
+    """
+    common = dict(
+        threshold=Decimal(10),
+        silence=Decimal(5),
+        end=BASE + Decimal(20),
+        packets=[{"id": "a", "queue": 0, "enqueue_time": BASE}],
+    )
+
+    exact = simulate(
+        build(**common, pauses=[{"queue": 0, "time": BASE, "duration": Decimal(10)}])
+    )
+    assert q0(exact)["isolation_times"] == []
+    assert q0(exact)["sent"] == [{"packet_id": "a", "time": BASE + Decimal(10)}]
+
+    later = simulate(
+        build(
+            **common,
+            pauses=[{"queue": 0, "time": BASE, "duration": Decimal(10) + NANO}],
+        )
+    )
+    assert q0(later)["isolation_times"] == [BASE + Decimal(10)]
+    assert q0(later)["dropped"] == [
+        {"packet_id": "a", "time": BASE + Decimal(10), "reason": "isolation_backlog"}
+    ]
+
+    earlier = simulate(
+        build(
+            **common,
+            pauses=[{"queue": 0, "time": BASE, "duration": Decimal(10) - NANO}],
+        )
+    )
+    assert q0(earlier)["isolation_times"] == []
+    assert q0(earlier)["sent"] == [
+        {"packet_id": "a", "time": BASE + Decimal(10) - NANO}
+    ]
+
+
+def test_recovery_moment_packet_dropped_but_one_nanosecond_later_sent():
+    """恢复当刻入队的包按隔离丢弃；晚 1 纳秒入队的包按恢复后的队列状态发出。"""
+    res = simulate(
+        build(
+            10, 5, BASE + Decimal(20),
+            packets=[
+                {"id": "backlog", "queue": 0, "enqueue_time": BASE},
+                {"id": "at_recovery", "queue": 0, "enqueue_time": BASE + Decimal(15)},
+                {
+                    "id": "after_recovery",
+                    "queue": 0,
+                    "enqueue_time": BASE + Decimal(15) + NANO,
+                },
+            ],
+            pauses=[{"queue": 0, "time": BASE, "duration": Decimal(12)}],
+        )
+    )
+    assert q0(res)["recovery_times"] == [BASE + Decimal(15)]
+    assert q0(res)["dropped"] == [
+        {
+            "packet_id": "backlog",
+            "time": BASE + Decimal(10),
+            "reason": "isolation_backlog",
+        },
+        {
+            "packet_id": "at_recovery",
+            "time": BASE + Decimal(15),
+            "reason": "isolated",
+        },
+    ]
+    assert q0(res)["sent"] == [
+        {"packet_id": "after_recovery", "time": BASE + Decimal(15) + NANO}
+    ]
+
+
+def test_silence_expiry_one_nanosecond_late_still_isolated():
+    """静默期满前 1 纳秒入队的包仍按隔离丢弃；期满后入队才发出。"""
+    res = simulate(
+        build(
+            10, 5, BASE + Decimal(20),
+            packets=[
+                {"id": "backlog", "queue": 0, "enqueue_time": BASE},
+                {
+                    "id": "just_before",
+                    "queue": 0,
+                    "enqueue_time": BASE + Decimal(15) - NANO,
+                },
+                {
+                    "id": "just_after",
+                    "queue": 0,
+                    "enqueue_time": BASE + Decimal(15) + NANO,
+                },
+            ],
+            pauses=[{"queue": 0, "time": BASE, "duration": Decimal(12)}],
+        )
+    )
+    assert q0(res)["recovery_times"] == [BASE + Decimal(15)]
+    assert q0(res)["dropped"] == [
+        {
+            "packet_id": "backlog",
+            "time": BASE + Decimal(10),
+            "reason": "isolation_backlog",
+        },
+        {
+            "packet_id": "just_before",
+            "time": BASE + Decimal(15) - NANO,
+            "reason": "isolated",
+        },
+    ]
+    assert q0(res)["sent"] == [
+        {"packet_id": "just_after", "time": BASE + Decimal(15) + NANO}
+    ]
+
+
+def test_times_are_decimal_not_float():
+    """结果中的时刻保持 Decimal，可在 10^9 量级保留纳秒，不会被 float 截断。"""
+    res = simulate(
+        build(
+            10, 5, BASE + Decimal(1),
+            packets=[{"id": "a", "queue": 0, "enqueue_time": BASE + NANO}],
+        )
+    )
+    sent_time = q0(res)["sent"][0]["time"]
+    assert isinstance(sent_time, Decimal)
+    assert sent_time == BASE + NANO
+    assert sent_time != Decimal(BASE)  # float 等价下两者会相等
+
+
+def test_end_time_is_processed_but_not_beyond():
+    """处理到终点当刻（含）；终点后的输入被拒绝在上层校验。"""
+    res = simulate(
+        build(
+            10, 5, BASE,
+            packets=[{"id": "a", "queue": 0, "enqueue_time": BASE}],
+        )
+    )
+    assert q0(res)["sent"] == [{"packet_id": "a", "time": BASE}]
+    assert res["end"] == BASE
+
+
+def test_long_interval_with_nanosecond_events_still_event_jumps():
+    """长间隔 + 纳秒级事件：仍按事件跳变，不做逐毫秒扫描。"""
+    res = simulate(
+        build(
+            10, 5, BASE,
+            packets=[
+                {"id": "a", "queue": 0, "enqueue_time": Decimal(0)},
+                {"id": "b", "queue": 0, "enqueue_time": BASE},
+            ],
+            pauses=[
+                {"queue": 0, "time": Decimal(0), "duration": Decimal(12)},
+                {"queue": 0, "time": BASE, "duration": Decimal(0)},
+            ],
+        )
+    )
+    q = q0(res)
+    assert q["isolation_times"] == [Decimal(10)]
+    assert q["recovery_times"] == [Decimal(15)]
+    assert q["sent"] == [{"packet_id": "b", "time": BASE}]
+
+
+def test_end_boundary_at_nanosecond_resolution():
+    """终点当刻的处理与 1 纳秒之差：含终点当刻，但不处理终点之后。"""
+    # 暂停到期比终点晚 1 纳秒 => 终点当刻仍待发。
+    still = simulate(
+        build(
+            100, 5, Decimal(9),
+            packets=[{"id": "a", "queue": 0, "enqueue_time": Decimal(0)}],
+            pauses=[{"queue": 0, "time": Decimal(0), "duration": Decimal(10)}],
+        )
+    )
+    assert q0(still)["pending"] == ["a"]
+    assert q0(still)["sent"] == []
+
+    # 暂停到期恰在终点 => 终点当刻发出。
+    at_end = simulate(
+        build(
+            100, 5, Decimal(10),
+            packets=[{"id": "a", "queue": 0, "enqueue_time": Decimal(0)}],
+            pauses=[{"queue": 0, "time": Decimal(0), "duration": Decimal(10)}],
+        )
+    )
+    assert q0(at_end)["sent"] == [{"packet_id": "a", "time": Decimal(10)}]
+    assert q0(at_end)["pending"] == []
